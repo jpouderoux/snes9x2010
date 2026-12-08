@@ -5250,6 +5250,59 @@ static void S9xDoDMA (void)
 									default:
 										while (count > 1)
 										{
+											/* 2026-12-08 (FBAlpha-Ultimate / MVSX): word pairs that
+											   end before the next H-event, written in one go (Star
+											   Fox sends its GSU frame buffer this way).  Without an
+											   H-event nothing else runs: no span is recorded, the
+											   blanking state, HDMA and the VRAM port settings cannot
+											   change, so the renderer is drained once, and each pair
+											   does what REGISTER_2118 + REGISTER_2119 and two
+											   UPDATE_COUNTERS do, with the clock advanced by the
+											   same SLOW_ONE_CYCLE per byte.  The pair that reaches
+											   the event takes the per-byte path, then this goes on. */
+											if (PPU.VMA.High && !PPU.VMA.FullGraphicCount && CHECK_INBLANK)
+											{
+												int32_t room = (CPU.NextEvent - 1 - CPU.Cycles) / (2 * SLOW_ONE_CYCLE);
+												int32_t n = count >> 1;
+
+												if (n > room)
+													n = room;
+												if (n > 0)
+												{
+													int32_t i;
+
+													S9xRenderDrain();
+													for (i = 0; i < n; i++)
+													{
+														uint32_t address = (PPU.VMA.Address << 1) & 0xffff;
+														uint8_t lo = *(base + p);
+														p += inc;
+														Memory.VRAM[address]     = lo;
+														Memory.VRAM[address + 1] = *(base + p);
+														p += inc;
+														IPPU.TileCached[TILE_2BIT][address >> 4] = FALSE;
+														IPPU.TileCached[TILE_4BIT][address >> 5] = FALSE;
+														IPPU.TileCached[TILE_8BIT][address >> 6] = FALSE;
+														IPPU.TileCached[TILE_2BIT_EVEN][address >> 4] = FALSE;
+														IPPU.TileCached[TILE_2BIT_EVEN][((address >> 4) - 1) & (MAX_2BIT_TILES - 1)] = FALSE;
+														IPPU.TileCached[TILE_2BIT_ODD] [address >> 4] = FALSE;
+														IPPU.TileCached[TILE_2BIT_ODD] [((address >> 4) - 1) & (MAX_2BIT_TILES - 1)] = FALSE;
+														IPPU.TileCached[TILE_4BIT_EVEN][address >> 5] = FALSE;
+														IPPU.TileCached[TILE_4BIT_EVEN][((address >> 5) - 1) & (MAX_4BIT_TILES - 1)] = FALSE;
+														IPPU.TileCached[TILE_4BIT_ODD] [address >> 5] = FALSE;
+														IPPU.TileCached[TILE_4BIT_ODD] [((address >> 5) - 1) & (MAX_4BIT_TILES - 1)] = FALSE;
+														PPU.VMA.Address += PPU.VMA.Increment;
+													}
+													d->TransferBytes -= 2 * n;
+													d->AAddress += 2 * n * inc;
+													CPU.Cycles += 2 * n * SLOW_ONE_CYCLE;
+													CPU.HDMARanInDMA = 0;
+													count -= 2 * n;
+													if (count <= 1)
+														break;
+												}
+											}
+
 											Work = *(base + p);
 											if (CHECK_INBLANK)
 												REGISTER_2118(Work);

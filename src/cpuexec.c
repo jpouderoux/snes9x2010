@@ -202,6 +202,92 @@ static uint8_t idle_loop_elimination_enable;
 
 static uint8_t finishedFrame = false;
 
+/* SuperFX GO-flag poll loop skip (exact).
+ *
+ * GSU games wait for the GSU with
+ *     loop: LDA $3030   ; SFR
+ *           AND #imm    ; GO
+ *           BNE loop    ; (or BEQ)
+ * (Star Fox: two such loops in WRAM, about 2500 SFR reads per frame).
+ * The GSU only runs from the H-events (S9xSuperFXExec) or from a CPU
+ * write to its registers, so between two H-events every iteration reads
+ * the same value and leaves the CPU in the same state: only the clock
+ * moves.  An iteration is watched once from loop head to loop head with
+ * no H-event in between and identical registers; its cost in cycles is
+ * then known, and the whole iterations that end strictly before the next
+ * H-event are skipped at once by advancing the clock.  The iteration that
+ * reaches the event runs normally (events can fire mid-instruction on a
+ * memory access at accuracy level 3), so the CPU leaves the loop at the
+ * same cycle as without the skip: the emulation is unchanged.
+ *
+ * s9x_gsu_poll_skip = 0 turns it off (host A/B). */
+int s9x_gsu_poll_skip = 1;
+uint32_t s9x_hevent_count;	/* H-events processed (any kind) */
+
+static struct
+{
+	uint8_t		valid;
+	uint32_t	pbpc;
+	uint32_t	events;
+	int32_t		cycles;
+	struct SRegisters regs;
+	uint8_t		carry, zero, negative, overflow;
+} gsu_poll;
+
+static void S9xGSUPollSkip (void)
+{
+	const uint8_t *p = CPU.PCBase + Registers.PCw;
+	uint32_t addr;
+	uint8_t v;
+
+	/* the 7 bytes in this memory block, 8-bit A, native mode */
+	if ((Registers.PCw & MEMMAP_MASK) > MEMMAP_BLOCK_SIZE - 7 || !CheckMemory() || CheckEmulation()
+	    || p[3] != 0x29 || (p[5] != 0xD0 && p[5] != 0xF0) || p[6] != 0xF9)
+	{
+		gsu_poll.valid = FALSE;
+		return;
+	}
+
+	/* LDA abs on a GSU register, not $3031 (reading it clears the GSU IRQ) */
+	addr = ICPU.ShiftedDB + (p[1] | (p[2] << 8));
+	if ((addr & 0x400000) || (addr & 0xffff) < 0x3000 || (addr & 0xffff) > 0x32ff || (addr & 0xffff) == 0x3031)
+	{
+		gsu_poll.valid = FALSE;
+		return;
+	}
+
+	/* the loop goes on with the value the GSU shows now */
+	v = Memory.FillRAM[addr & 0xffff] & p[4];
+	if ((p[5] == 0xD0) != (v != 0))
+	{
+		gsu_poll.valid = FALSE;
+		return;
+	}
+
+	if (gsu_poll.valid && gsu_poll.pbpc == Registers.PBPC && gsu_poll.events == s9x_hevent_count
+	    && !memcmp(&gsu_poll.regs, &Registers, sizeof(Registers))
+	    && gsu_poll.carry == ICPU._Carry && gsu_poll.zero == ICPU._Zero
+	    && gsu_poll.negative == ICPU._Negative && gsu_poll.overflow == ICPU._Overflow)
+	{
+		int32_t cost = CPU.Cycles - gsu_poll.cycles;
+		int32_t room = CPU.NextEvent - 1 - CPU.Cycles;
+
+		/* three instructions: a few tens of master cycles */
+		if (cost > 0 && cost <= 96 && room >= cost)
+			CPU.Cycles += (room / cost) * cost;
+	}
+
+	gsu_poll.valid    = TRUE;
+	gsu_poll.pbpc     = Registers.PBPC;
+	gsu_poll.events   = s9x_hevent_count;
+	gsu_poll.cycles   = CPU.Cycles;
+	gsu_poll.regs     = Registers;
+	gsu_poll.carry    = ICPU._Carry;
+	gsu_poll.zero     = ICPU._Zero;
+	gsu_poll.negative = ICPU._Negative;
+	gsu_poll.overflow = ICPU._Overflow;
+}
+
 void S9xMainLoop (void)
 {
 	do
@@ -262,6 +348,10 @@ void S9xMainLoop (void)
 					break;
 
 			}
+
+			if (CPU.PCBase && CPU.PCBase[Registers.PCw] == 0xAD && !CPU.Flags
+			    && Settings.SuperFX && s9x_gsu_poll_skip)
+				S9xGSUPollSkip();
 
 			Opcodes = S9xOpcodesSlow;
 
@@ -948,6 +1038,8 @@ static uint8_t S9xDoHDMA (uint8_t byte)
 void S9xDoHEventProcessing (void)
 {
 	uint8_t tmp;
+
+	s9x_hevent_count++;
 
 	switch (CPU.WhichEvent)
 	{

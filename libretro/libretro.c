@@ -1493,6 +1493,9 @@ void retro_deinit(void)
 		sw_fb_active = false;
 	}
 
+#if defined(HAVE_THREADS)
+	S9xAPUThreadStop();
+#endif
 	Deinit();
 #if defined(HAVE_THREADS)
 	S9xRenderThreadStop();
@@ -2172,6 +2175,7 @@ bool retro_load_game(const struct retro_game_info *game)
 	   runs before the frontend has answered for any of them. */
 	if (threaded_ppu_pref)
 		S9xRenderThreadStart();
+	S9xAPUThreadStart();
 #endif
 
 	return TRUE;
@@ -2330,6 +2334,7 @@ void retro_unload_game (void)
 #if defined(HAVE_THREADS)
 	/* With the content, so a load that follows starts from the option
 	   as it reads then rather than as it read for the last one. */
+	S9xAPUThreadStop();
 	S9xRenderThreadStop();
 #endif
 	S9xHdPackDeinit();

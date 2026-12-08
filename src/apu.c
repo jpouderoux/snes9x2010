@@ -3571,6 +3571,197 @@ static uint32_t		ratio_numerator = APU_NUMERATOR_NTSC;
 static uint32_t		ratio_denominator = APU_DENOMINATOR_NTSC;
 
 /***********************************************************************************
+	APU ON ANOTHER CORE (2026-12-08, FBAlpha-Ultimate / MVSX)
+
+	The S-CPU drives the SPC700 + S-DSP through four ports only.  Between two
+	port accesses the APU is advanced once per scanline, by S9xAPUExecute
+	(spc_end_frame up to the CPU's clock), and nothing on the CPU side reads
+	its state.  So the per-line catch-ups are queued for an APU thread, in
+	the same order and with the same end times as before, and the CPU
+	thread only waits for the queue to empty (S9xAPUSync) before anything
+	that touches the APU: a port read or write, the end-of-frame audio
+	drain, save / load state, reset, timing changes.  The APU then runs
+	exactly the same calls as on one thread: same sound, same emulation.
+
+	The clock bookkeeping (reference_time, spc_remainder, the ratio) stays on
+	the CPU thread; the APU thread only sees the end times.  The queue is
+	single producer / single consumer; the APU thread is woken every
+	APU_KICK lines (a futex wake per line would cost more than it saves)
+	and at each sync.  Star Fox: ~0.5 port access per frame.
+
+	s9x_apu_thread (set by the host before the game is loaded) turns it on.
+ ***********************************************************************************/
+
+int s9x_apu_thread = 0;
+
+#if defined(HAVE_THREADS)
+#include <retro_atomic.h>
+#include <rthreads/rthreads.h>
+#include <rthreads/retro_eventcount.h>
+#include <features/features_cpu.h>
+
+#define APU_QUEUE	1024	/* lines (a frame has 262 / 312) */
+#define APU_KICK	16	/* lines queued between two wake-ups */
+#define APU_SPIN	256	/* re-reads before parking */
+
+static int32_t			apu_queue[APU_QUEUE];
+static retro_atomic_size_t	apu_queued;	/* written by the CPU thread */
+static retro_atomic_size_t	apu_done;	/* written by the APU thread */
+static size_t			apu_queued_local, apu_kicked;
+static retro_eventcount_t	apu_work, apu_idle;
+static retro_atomic_int_t	apu_quit;
+static sthread_t		*apu_thr;
+static int			apu_running;
+static unsigned			apu_spin;
+
+static void spc_end_frame( int end_time );
+
+static void S9xAPUThread (void *unused)
+{
+	(void) unused;
+
+	for (;;)
+	{
+		size_t done   = retro_atomic_load_relaxed_size(&apu_done);
+		size_t queued = retro_atomic_load_acquire_size(&apu_queued);
+
+		if (done == queued)
+		{
+			unsigned spin;
+			int key;
+
+			if (retro_atomic_load_acquire_int(&apu_quit))
+				return;
+
+			for (spin = 0; spin < apu_spin; spin++)
+			{
+				if (retro_atomic_load_acquire_size(&apu_queued) != done
+				    || retro_atomic_load_acquire_int(&apu_quit))
+					break;
+				retro_cpu_relax();
+			}
+			if (spin < apu_spin)
+				continue;
+
+			key = retro_eventcount_prepare_wait(&apu_work);
+			if (retro_atomic_load_acquire_size(&apu_queued) != done
+			    || retro_atomic_load_acquire_int(&apu_quit))
+			{
+				retro_eventcount_cancel_wait(&apu_work);
+				continue;
+			}
+			retro_eventcount_commit_wait(&apu_work, key);
+			continue;
+		}
+
+		while (done != queued)
+		{
+			spc_end_frame(apu_queue[done % APU_QUEUE]);
+			done++;
+		}
+		retro_atomic_store_release_size(&apu_done, done);
+		retro_eventcount_notify(&apu_idle);
+	}
+}
+
+/* Wait until the APU thread has run every queued line. */
+void S9xAPUSync (void)
+{
+	if (!apu_running)
+		return;
+	if (retro_atomic_load_acquire_size(&apu_done) == apu_queued_local)
+		return;
+
+	apu_kicked = apu_queued_local;
+	retro_eventcount_notify(&apu_work);
+
+	for (;;)
+	{
+		unsigned spin;
+		int key;
+
+		for (spin = 0; spin < apu_spin; spin++)
+		{
+			if (retro_atomic_load_acquire_size(&apu_done) == apu_queued_local)
+				return;
+			retro_cpu_relax();
+		}
+
+		key = retro_eventcount_prepare_wait(&apu_idle);
+		if (retro_atomic_load_acquire_size(&apu_done) == apu_queued_local)
+		{
+			retro_eventcount_cancel_wait(&apu_idle);
+			return;
+		}
+		retro_eventcount_commit_wait(&apu_idle, key);
+	}
+}
+
+static void S9xAPUQueue (int32_t end_time)
+{
+	if (apu_queued_local - retro_atomic_load_acquire_size(&apu_done) >= APU_QUEUE)
+		S9xAPUSync();
+
+	apu_queue[apu_queued_local % APU_QUEUE] = end_time;
+	apu_queued_local++;
+	retro_atomic_store_release_size(&apu_queued, apu_queued_local);
+
+	if (apu_queued_local - apu_kicked >= APU_KICK)
+	{
+		apu_kicked = apu_queued_local;
+		retro_eventcount_notify(&apu_work);
+	}
+}
+
+void S9xAPUThreadStart (void)
+{
+	if (apu_running || !s9x_apu_thread || cpu_features_get_core_amount() < 2)
+		return;
+
+	apu_queued_local = apu_kicked = 0;
+	retro_atomic_size_init(&apu_queued, 0);
+	retro_atomic_size_init(&apu_done, 0);
+	retro_atomic_int_init(&apu_quit, 0);
+	apu_spin = APU_SPIN;
+
+	if (!retro_eventcount_init(&apu_work))
+		return;
+	if (!retro_eventcount_init(&apu_idle))
+	{
+		retro_eventcount_free(&apu_work);
+		return;
+	}
+	apu_thr = sthread_create(S9xAPUThread, NULL);
+	if (!apu_thr)
+	{
+		retro_eventcount_free(&apu_idle);
+		retro_eventcount_free(&apu_work);
+		return;
+	}
+	apu_running = 1;
+}
+
+void S9xAPUThreadStop (void)
+{
+	if (!apu_running)
+		return;
+
+	S9xAPUSync();
+	retro_atomic_store_release_int(&apu_quit, 1);
+	retro_eventcount_notify(&apu_work);
+	sthread_join(apu_thr);
+	retro_eventcount_free(&apu_idle);
+	retro_eventcount_free(&apu_work);
+	apu_thr = NULL;
+	apu_running = 0;
+}
+#else
+void S9xAPUSync (void) { }
+void S9xAPUThreadStart (void) { }
+void S9xAPUThreadStop (void) { }
+#endif
+
+/***********************************************************************************
 	APU AUDIO PATH
 
 	bsnes-style: SPC's DSP writes stereo pairs into landing_buffer over the
@@ -3603,7 +3794,10 @@ static uint32_t		ratio_denominator = APU_DENOMINATOR_NTSC;
 
 const short *S9xDrainAudio (int *count_out)
 {
-	int written = (int)(dsp_m.out - landing_buffer);
+	int written;
+
+	S9xAPUSync();
+	written = (int)(dsp_m.out - landing_buffer);
 	if (written < 0)
 		written = 0;
 
@@ -3730,12 +3924,17 @@ uint8_t S9xInitAPU (void)
 
 /* Emulated port read at specified time */
 
-uint8_t S9xAPUReadPort (int port)	{ return ((uint8_t) spc_run_until_(S9X_APU_GET_CLOCK(CPU.Cycles))[port]); }
+uint8_t S9xAPUReadPort (int port)
+{
+	S9xAPUSync();
+	return ((uint8_t) spc_run_until_(S9X_APU_GET_CLOCK(CPU.Cycles))[port]);
+}
 
 /* Emulated port write at specified time */
 
 void S9xAPUWritePort (int port, uint8_t byte)
 {
+	S9xAPUSync();
 	spc_run_until_( S9X_APU_GET_CLOCK(CPU.Cycles) ) [0x10 + port] = byte;
 	m.ram.ram [0xF4 + port] = byte;
 }
@@ -3755,6 +3954,11 @@ void S9xAPUExecute (void)
 	   from overflowing uint32_t (per-frame products would). The libretro
 	   driver is the sole caller path; sample drainage happens once at
 	   end-of-frame in retro_run, not from inside this function. */
+#if defined(HAVE_THREADS)
+	if (apu_running)
+		S9xAPUQueue(S9X_APU_GET_CLOCK(CPU.Cycles));
+	else
+#endif
 	spc_end_frame(S9X_APU_GET_CLOCK(CPU.Cycles));
 
 	spc_remainder = S9X_APU_GET_CLOCK_REMAINDER(CPU.Cycles);
@@ -3763,6 +3967,7 @@ void S9xAPUExecute (void)
 
 void S9xAPUTimingSetSpeedup (int ticks)
 {
+	S9xAPUSync();
 	if (ticks != 0)
 	{
 		char buf[128];
@@ -3781,11 +3986,13 @@ void S9xAPUTimingSetSpeedup (int ticks)
 
 void S9xAPUAllowTimeOverflow (uint8_t allow)
 {
+	S9xAPUSync();
 	allow_time_overflow = allow;
 }
 
 void S9xResetAPU (void)
 {
+	S9xAPUSync();
 	reference_time = 0;
 	spc_remainder = 0;
 	spc_reset();
@@ -3795,6 +4002,7 @@ void S9xResetAPU (void)
 
 void S9xSoftResetAPU (void)
 {
+	S9xAPUSync();
 	reference_time = 0;
 	spc_remainder = 0;
 	spc_soft_reset();
@@ -3824,6 +4032,7 @@ void S9xAPUSaveState (uint8_t *block)
 {
 	uint8_t *ptr = block;
 
+	S9xAPUSync();
 	spc_copy_state(&ptr, from_apu_to_state);
 
 	SET_LE32(ptr, reference_time);
@@ -3843,6 +4052,7 @@ void S9xAPULoadState (uint8_t *block)
 {
 	uint8_t *ptr = block;
 
+	S9xAPUSync();
 	S9xResetAPU();
 
 	spc_copy_state(&ptr, to_apu_from_state);
