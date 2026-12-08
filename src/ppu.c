@@ -2165,6 +2165,16 @@ static int                 rt_running;
  * run while this one turns and every iteration is waste. */
 #define S9X_RT_SPIN 256
 static unsigned rt_spin;
+
+/* 2026-12-08 (FBAlpha-Ultimate / MVSX): spans published between two wake-ups
+ * of the renderer.  A parked renderer costs a futex wake per notify, and a
+ * game that splits its frame in many spans (Star Fox: ~58) paid one per span
+ * (~6 % of the CPU thread on the MVSX).  The renderer is now woken once
+ * s9x_rt_kick spans wait, and by every barrier (S9xRenderDrain) before it
+ * waits: the spans and what is drawn from them are unchanged, only when the
+ * renderer starts on them.  1 = a wake-up per span, as before. */
+int s9x_rt_kick = 4;
+static size_t rt_kicked;
 #endif
 
 /* Palette and object-table updates waiting to be applied.
@@ -2862,6 +2872,7 @@ void S9xRenderThreadStart(void)
       return;
 
    retro_atomic_size_init(&rt_recorded, span_recorded);
+   rt_kicked = span_recorded;
    retro_atomic_size_init(&rt_drawn,    span_drawn);
    retro_atomic_int_init(&rt_quit, 0);
 
@@ -2937,6 +2948,13 @@ void S9xRenderDrain (void)
 
          if (retro_atomic_load_acquire_size(&rt_drawn) == rec)
             break;
+
+         /* the renderer may be parked on spans it was not woken for */
+         if (rt_kicked != rec)
+         {
+            rt_kicked = rec;
+            retro_eventcount_notify(&rt_work);
+         }
 
          for (spin = 0; spin < rt_spin; spin++)
          {
@@ -3015,7 +3033,11 @@ void S9xUpdateScreen (void)
 	{
 		/* The span is written before the counter that publishes it. */
 		retro_atomic_store_release_size(&rt_recorded, span_recorded);
-		retro_eventcount_notify(&rt_work);
+		if (span_recorded - rt_kicked >= (size_t) s9x_rt_kick)
+		{
+			rt_kicked = span_recorded;
+			retro_eventcount_notify(&rt_work);
+		}
 	}
 	else
 #endif
